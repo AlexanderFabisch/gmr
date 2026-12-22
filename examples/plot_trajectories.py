@@ -7,10 +7,10 @@ We learn a GMM from multiple similar trajectories that consist of points
 (t, x_1, x_2), where t is a time variable and x_1 and x_2 are 2D coordinates.
 The GMM is initialized from a Bayesian GMM of sklearn to get a better fit
 of the data, which is otherwise difficult in this case, where we have discrete
-steps in the time dimension and x_1.
+steps in the time dimension.
 
-We compare the 95 % confidence interval in x_2 between the original data and
-the learned GMM.
+We condition the GMM on t and compare the 95 % confidence intervals of x_1
+and x_2 over time between the original data and the learned GMM.
 """
 print(__doc__)
 
@@ -73,7 +73,8 @@ def make_demonstrations(n_demonstrations, n_steps, sigma=0.25, mu=0.5,
     for i in range(n_demonstrations):
         noisy_sigma = sigma * random_state.normal(1.0, 0.1)
         noisy_mu = mu * random_state.normal(1.0, 0.1)
-        X[0, :, i] = T
+        noisy_amplitude = random_state.normal(0.3, 0.1)
+        X[0, :, i] = T + noisy_amplitude * np.sin(np.pi * T)
         X[1, :, i] = T + (1 / (noisy_sigma * np.sqrt(2 * np.pi)) *
                           np.exp(-0.5 * ((T - noisy_mu) /
                                          noisy_sigma) ** 2))
@@ -101,9 +102,8 @@ X, _ = make_demonstrations(
     n_demonstrations=10, n_steps=50, goal=np.array([1., 2.]),
     random_state=0)
 X = X.transpose(2, 1, 0)
-steps = X[:, :, 0].mean(axis=0)
-expected_mean = X[:, :, 1].mean(axis=0)
-expected_std = X[:, :, 1].std(axis=0)
+expected_mean = X.mean(axis=0)
+expected_std = X.std(axis=0)
 
 n_demonstrations, n_steps, n_task_dims = X.shape
 X_train = np.empty((n_demonstrations, n_steps, n_task_dims + 1))
@@ -116,7 +116,8 @@ random_state = check_random_state(0)
 n_components = 4
 initial_means = kmeansplusplus_initialization(X_train, n_components, random_state)
 initial_covs = covariance_initialization(X_train, n_components)
-bgmm = BayesianGaussianMixture(n_components=n_components, max_iter=100).fit(X_train)
+bgmm = BayesianGaussianMixture(
+    n_components=n_components, max_iter=100, random_state=0).fit(X_train)
 gmm = GMM(
     n_components=n_components,
     priors=bgmm.weights_,
@@ -124,60 +125,62 @@ gmm = GMM(
     covariances=bgmm.covariances_,
     random_state=random_state)
 
-plt.figure(figsize=(10, 5))
-plt.subplot(121)
-plt.title("Confidence Interval from GMM")
-
-plt.plot(X[:, :, 0].T, X[:, :, 1].T, c="k", alpha=0.1)
+fig, axes = plt.subplots(2, 2, figsize=(10, 8), sharex=True, sharey="row")
+axes[0, 0].set_title("Confidence Interval from GMM")
+axes[0, 1].set_title("Confidence Interval from Raw Data")
 
 means_over_time = []
-y_stds = []
+stds_over_time = []
+samples_over_time = []
 for step in t:
     conditional_gmm = gmm.condition([0], np.array([step]))
     conditional_mvn = conditional_gmm.to_mvn()
     means_over_time.append(conditional_mvn.mean)
-    y_stds.append(np.sqrt(conditional_mvn.covariance[1, 1]))
-    samples = conditional_gmm.sample(100)
-    plt.scatter(samples[:, 0], samples[:, 1], s=1)
+    stds_over_time.append(np.sqrt(np.diag(conditional_mvn.covariance)))
+    samples_over_time.append(conditional_gmm.sample(100))
 means_over_time = np.array(means_over_time)
-y_stds = np.array(y_stds)
+stds_over_time = np.array(stds_over_time)
+samples_over_time = np.array(samples_over_time)
 
-plt.plot(means_over_time[:, 0], means_over_time[:, 1], c="r", lw=2)
-plt.fill_between(
-    means_over_time[:, 0],
-    means_over_time[:, 1] - 1.96 * y_stds,
-    means_over_time[:, 1] + 1.96 * y_stds,
-    color="r", alpha=0.5)
+for d in range(n_task_dims):
+    ax = axes[d, 0]
+    ax.plot(t, X[:, :, d].T, c="k", alpha=0.1)
+    for step, samples in zip(t, samples_over_time):
+        ax.scatter(np.full(len(samples), step), samples[:, d], s=1)
+    ax.plot(t, means_over_time[:, d], c="r", lw=2)
+    ax.fill_between(
+        t,
+        means_over_time[:, d] - 1.96 * stds_over_time[:, d],
+        means_over_time[:, d] + 1.96 * stds_over_time[:, d],
+        color="r", alpha=0.5)
 
-if plot_covariances:
-    colors = cycle(["r", "g", "b"])
-    for factor in np.linspace(0.5, 4.0, 8):
-        new_gmm = GMM(
-            n_components=len(gmm.means), priors=gmm.priors,
-            means=gmm.means[:, 1:], covariances=gmm.covariances[:, 1:, 1:],
-            random_state=gmm.random_state)
-        for mean, (angle, width, height) in new_gmm.to_ellipses(factor):
-            ell = Ellipse(xy=mean, width=width, height=height,
-                            angle=np.degrees(angle))
-            ell.set_alpha(0.15)
-            ell.set_color(next(colors))
-            plt.gca().add_artist(ell)
+    if plot_covariances:
+        colors = cycle(["r", "g", "b"])
+        dims = [0, d + 1]  # marginal over (t, x_d)
+        for factor in np.linspace(0.5, 4.0, 8):
+            new_gmm = GMM(
+                n_components=len(gmm.means), priors=gmm.priors,
+                means=gmm.means[:, dims],
+                covariances=gmm.covariances[:, dims][:, :, dims],
+                random_state=gmm.random_state)
+            for mean, (angle, width, height) in new_gmm.to_ellipses(factor):
+                ell = Ellipse(xy=mean, width=width, height=height,
+                              angle=np.degrees(angle))
+                ell.set_alpha(0.15)
+                ell.set_color(next(colors))
+                ax.add_artist(ell)
 
-plt.xlabel("$x_1$")
-plt.ylabel("$x_2$")
+    ax = axes[d, 1]
+    ax.plot(t, X[:, :, d].T, c="k", alpha=0.1)
+    ax.plot(t, expected_mean[:, d], c="r", lw=2)
+    ax.fill_between(
+        t,
+        expected_mean[:, d] - 1.96 * expected_std[:, d],
+        expected_mean[:, d] + 1.96 * expected_std[:, d],
+        color="r", alpha=0.5)
 
-plt.subplot(122)
-plt.title("Confidence Interval from Raw Data")
-plt.plot(X[:, :, 0].T, X[:, :, 1].T, c="k", alpha=0.1)
-
-plt.plot(steps, expected_mean, c="r", lw=2)
-plt.fill_between(
-    steps,
-    expected_mean - 1.96 * expected_std,
-    expected_mean + 1.96 * expected_std,
-    color="r", alpha=0.5)
-
-plt.xlabel("$x_1$")
-plt.ylabel("$x_2$")
+    axes[d, 0].set_ylabel("$x_%d$" % (d + 1))
+axes[1, 0].set_xlabel("$t$")
+axes[1, 1].set_xlabel("$t$")
 
 plt.show()
